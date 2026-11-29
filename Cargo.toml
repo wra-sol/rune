@@ -266,6 +266,14 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Tests inherit dev (line tables, debug assertions, overflow checks) but compile at opt-level 1,
+# dependencies included: exhaustive walks and layout-heavy suites ran 10-20x slower unoptimised.
+[profile.test]
+opt-level = 1
+
+[profile.test.package."*"]
+opt-level = 1
+
 [profile.release]
 codegen-units = 16
 incremental = true
