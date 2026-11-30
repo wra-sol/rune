@@ -2,7 +2,7 @@
 //! handlers a pointer or keyboard user reaches: a click presses it, an increment steps it as
 //! an arrow key does, a new value goes through the field's editor and its change handler.
 
-use accesskit::{Action as Ak, ActionData, ActionRequest, ScrollUnit};
+use accesskit::{Action as Ak, ActionData, ActionRequest, ScrollUnit, TreeId};
 
 use super::*;
 use super::a11y_tree::{ROOT, split_id, sub_link};
@@ -28,8 +28,15 @@ const LINE: f32 = 40.0;
 
 impl<S: 'static> Runtime<S> {
     /// Queues what `request` asks for its frame, if it names an element that can do it. Returns
-    /// whether it queued anything (the host then draws a frame).
+    /// whether it queued anything (the host then draws a frame). An action aimed at a grafted
+    /// tree goes to the host's handler (`Runtime::a11y_action_handler`); Rune runs none of it.
     pub(crate) fn a11y_action(&mut self, request: &ActionRequest) -> bool {
+        if request.target_tree != TreeId::ROOT {
+            if !self.a11y.grafts.pages.iter().any(|g| g.tree == request.target_tree) { return false; }
+            let Some(handler) = self.a11y.action.clone() else { return false };
+            handler(request.target_tree, request.clone());
+            return true;
+        }
         if request.target_node == ROOT {
             return false;
         }

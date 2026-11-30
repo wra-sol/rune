@@ -822,8 +822,8 @@ pub struct Runtime<S: 'static> {
     drag_ends: crate::drag_out::DragEnds,
     /// Drag-outs whose `on_drag_start` ran and whose `on_drag_end` hasn't yet.
     drags_open: usize,
-    /// The accessibility tree, while an assistive client listens (`a11y/tree.rs`).
-    a11y: Option<Box<a11y_tree::A11yTree>>,
+    /// The accessibility subsystem, which outlives any one adapter (`a11y/tree.rs`).
+    pub(crate) a11y: a11y_tree::A11y,
 }
 
 impl<S: 'static> Runtime<S> {
@@ -1082,7 +1082,7 @@ impl<S: 'static> Runtime<S> {
             drag_out_request: None,
             drag_ends: Default::default(),
             drags_open: 0,
-            a11y: None,
+            a11y: Default::default(),
         }
     }
 }

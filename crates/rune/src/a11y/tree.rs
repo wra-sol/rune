@@ -8,7 +8,7 @@
 //! pixels. A scroll viewport carries its offset as its own transform, so scrolling changes one
 //! node, not every row under it.
 
-use accesskit::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
+use accesskit::{ActionRequest, Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TreeId, TreeInfo, TreeUpdate};
 
 use super::*;
 
@@ -19,6 +19,8 @@ const TOOLTIP: AkId = AkId(2);
 /// Bits under an element's id for the nodes it owns: its text's lines and links.
 const SUB: u32 = 16;
 const LINK_BASE: u64 = 0x8000;
+/// Graft node ids sit above every element's, whose id is its `NodeId << 16`.
+const GRAFT_BASE: u64 = 1 << 62;
 
 pub(crate) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
 pub(crate) fn line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 1)) }
@@ -27,6 +29,42 @@ pub(crate) fn link_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (LINK
 /// `1..LINK_BASE`, a link from `LINK_BASE`.
 pub(crate) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
 pub(crate) fn sub_link(sub: u64) -> Option<usize> { (sub >= LINK_BASE).then(|| (sub - LINK_BASE) as usize) }
+
+/// A host's AccessKit tree grafted under one of our elements (an embedded page, say). The
+/// element lists a graft node in its children; that node's `tree_id` is the host's, whose own
+/// nodes and updates the platform adapter then holds beside ours.
+pub(crate) struct Graft {
+    /// The key of the element whose children include the graft node.
+    pub(crate) parent: String,
+    /// The host's tree.
+    pub(crate) tree: TreeId,
+    /// The node in our tree that points at it.
+    pub(crate) node: AkId,
+    /// A full update for the tree has reached the adapter since it (re)started. AccessKit
+    /// panics on a tree's first update without its info, so deltas wait for one.
+    seeded: bool,
+}
+
+/// Host trees grafted under our elements, and the deltas they sent since the adapter's last
+/// turn (`Runtime::a11y_graft`).
+#[derive(Default)]
+pub(crate) struct Grafts {
+    pub(crate) pages: Vec<Graft>,
+    /// Deltas waiting for the adapter's next turn.
+    pub(crate) pending: Vec<TreeUpdate>,
+    /// The next graft node's id.
+    next: u64,
+}
+
+/// The accessibility subsystem: the tree the adapter holds while a client listens, the host
+/// trees grafted under our elements, and where their actions go. It outlives any one adapter.
+#[derive(Default)]
+pub(crate) struct A11y {
+    pub(crate) tree: Option<Box<A11yTree>>,
+    pub(crate) grafts: Grafts,
+    /// Where an action aimed at a grafted tree goes: Rune runs none of it.
+    pub(crate) action: Option<std::sync::Arc<dyn Fn(TreeId, ActionRequest) + Send + Sync>>,
+}
 
 /// What a tree update read last time: when none of it moved, nothing it builds can have.
 #[derive(Clone, PartialEq, Default)]
@@ -38,6 +76,8 @@ struct Stamp {
     viewport: (u32, u32, u32),
     name: u64,
     tooltip: u64,
+    /// The grafted trees, which a walk places a graft node for.
+    grafts: u64,
 }
 
 /// An activated tree: what the platform adapter holds, to diff the next update against.
@@ -93,6 +133,8 @@ pub(super) struct Walk {
 struct Slot {
     id: AkId,
     element: Option<usize>,
+    /// The host tree this slot grafts, when it is a graft node.
+    graft: Option<TreeId>,
     walk: Walk,
     role: Role,
     print: u64,
@@ -133,27 +175,82 @@ pub(super) fn rect(r: [f32; 4], shift: [f32; 2]) -> AkRect {
 }
 
 impl<S: 'static> Runtime<S> {
+    /// Graft a host's AccessKit tree under the element keyed `parent`, so the platform adapter
+    /// reaches the host's nodes (an embedded page's, say) as our tree's children. The next
+    /// tree update carries a graft node for it, and the host's own updates go through
+    /// [`Runtime::a11y_subtree`]. False when `tree` is the root tree, or already grafted.
+    ///
+    /// The parent is found by key at build time, so a graft may be registered before the
+    /// element exists; until it does, the host's tree is not sent. Rune runs no action on a
+    /// grafted tree: [`Runtime::a11y_action_handler`] hears them.
+    pub fn a11y_graft(&mut self, parent: &str, tree: TreeId) -> bool {
+        if tree == TreeId::ROOT || self.a11y.grafts.pages.iter().any(|g| g.tree == tree) { return false; }
+        let node = AkId(GRAFT_BASE | self.a11y.grafts.next);
+        self.a11y.grafts.next += 1;
+        self.a11y.grafts.pages.push(Graft { parent: parent.to_owned(), tree, node, seeded: false });
+        true
+    }
+
+    /// Stop grafting `tree`: the next update drops its graft node, and the adapter drops
+    /// everything under it. Deltas still queued for it are dropped too.
+    pub fn a11y_ungraft(&mut self, tree: TreeId) -> bool {
+        let count = self.a11y.grafts.pages.len();
+        self.a11y.grafts.pages.retain(|g| g.tree != tree);
+        self.a11y.grafts.pending.retain(|u| u.tree_id != tree);
+        self.a11y.grafts.pages.len() != count
+    }
+
+    /// Queue one of a grafted tree's updates for the adapter, as the host delivered it: the
+    /// adapter sends it right after this tree's own next update. False when `update` names a
+    /// tree that is not grafted, when the tree's first update does not carry its [`TreeInfo`]
+    /// (AccessKit requires it), or while the graft node pointing at it has not reached the
+    /// adapter (before the first frame after activation: the host resends its full update).
+    pub fn a11y_subtree(&mut self, update: TreeUpdate) -> bool {
+        let Some(g) = self.a11y.grafts.pages.iter_mut().find(|g| g.tree == update.tree_id) else { return false };
+        if !g.seeded && update.tree.is_none() { return false; }
+        if !self.a11y.tree.as_ref().is_some_and(|t| t.sent.contains_key(&g.node.0)) { return false; }
+        g.seeded = true;
+        self.a11y.grafts.pending.push(update);
+        true
+    }
+
+    /// Where an action request aimed at a grafted tree goes, instead of being dropped. Rune
+    /// runs no action on a grafted tree: the host owns its nodes and their behaviour.
+    pub fn a11y_action_handler(&mut self, handler: Box<dyn Fn(TreeId, ActionRequest) + Send + Sync>) {
+        self.a11y.action = Some(std::sync::Arc::from(handler));
+    }
+
+    /// The grafted trees' updates waiting for the adapter's next turn, in the order they
+    /// arrived. The adapter sends them after this tree's own update, so the graft nodes exist
+    /// before their trees do.
+    pub(crate) fn a11y_take_subtrees(&mut self) -> Vec<TreeUpdate> { std::mem::take(&mut self.a11y.grafts.pending) }
+
     /// An assistive client asked for this surface's tree: the next update holds all of it.
     pub(crate) fn a11y_activate(&mut self, name: &str) {
-        let tree = self.a11y.get_or_insert_with(Default::default);
+        let tree = self.a11y.tree.get_or_insert_with(Default::default);
         tree.full = true;
         tree.stamp = None;
         name.clone_into(&mut tree.name);
     }
 
-    /// Nobody listens any more: drop the tree and stop building it.
-    pub(crate) fn a11y_deactivate(&mut self) { self.a11y = None; }
+    /// Nobody listens any more: drop the tree and stop building it. Grafted trees start cold
+    /// with the next adapter, so their hosts resend a full update before deltas.
+    pub(crate) fn a11y_deactivate(&mut self) {
+        self.a11y.tree = None;
+        self.a11y.grafts.pending.clear();
+        for g in &mut self.a11y.grafts.pages { g.seeded = false; }
+    }
 
     /// What the last update changed that AccessKit doesn't announce.
     #[cfg_attr(not(all(feature = "accessibility", target_os = "windows")), allow(dead_code))]
-    pub(crate) fn a11y_changes(&self) -> Changes { self.a11y.as_ref().map_or_else(Changes::default, |t| t.changes) }
+    pub(crate) fn a11y_changes(&self) -> Changes { self.a11y.tree.as_ref().map_or_else(Changes::default, |t| t.changes) }
 
     /// The update to send the adapter, when the tree is active and something it shows changed
     /// since the last one. `None` before the first frame has laid anything out.
     pub(crate) fn a11y_update(&mut self) -> Option<TreeUpdate> {
-        if self.a11y.is_none() || self.drawn.len() != self.nodes.len() || self.nodes.is_empty() { return None; }
+        if self.a11y.tree.is_none() || self.drawn.len() != self.nodes.len() || self.nodes.is_empty() { return None; }
         let stamp = self.a11y_stamp();
-        let tree = self.a11y.as_ref()?;
+        let tree = self.a11y.tree.as_ref()?;
         if !tree.full && tree.stamp.as_ref() == Some(&stamp) { return None; }
         // Only scrolled: the rows keep their bounds in their viewport's content space, so only
         // the viewports' offsets change. Sticky elements move against the content; they don't.
@@ -161,11 +258,11 @@ impl<S: 'static> Runtime<S> {
             && tree.stamp.as_ref().is_some_and(|s| Stamp { scrolls: stamp.scrolls, ..s.clone() } == stamp);
         if scrolled_only { return self.a11y_scrolled(stamp); }
         let found = self.a11y_walk();
-        let tree = self.a11y.as_ref()?;
+        let tree = self.a11y.tree.as_ref()?;
         let full = tree.full;
         let changed: Vec<bool> = found.slots.iter().map(|s| full || tree.sent.get(&s.id.0).is_none_or(|old| old.print != s.print)).collect();
         let nodes = self.a11y_build(&found, &changed, &tree.name);
-        let tree = self.a11y.as_mut()?;
+        let tree = self.a11y.tree.as_mut()?;
         tree.stamp = Some(stamp);
         tree.full = false;
         tree.pass = tree.pass.wrapping_add(1);
@@ -213,7 +310,7 @@ impl<S: 'static> Runtime<S> {
     #[cfg(test)]
     fn a11y_check_sent(&self) {
         if !CHECK_SENT.get() { return; }
-        let Some(tree) = self.a11y.as_ref() else { return };
+        let Some(tree) = self.a11y.tree.as_ref() else { return };
         let whole = self.accessibility_tree();
         assert_eq!(whole.nodes.len(), tree.sent.len(), "the sent tree has the whole tree's nodes");
         for (id, node) in &whole.nodes {
@@ -224,13 +321,13 @@ impl<S: 'static> Runtime<S> {
 
     /// A turn that only scrolled: rebuilds the scroll viewports alone.
     fn a11y_scrolled(&mut self, stamp: Stamp) -> Option<TreeUpdate> {
-        let scrollers = std::mem::take(&mut self.a11y.as_mut()?.scrollers);
+        let scrollers = std::mem::take(&mut self.a11y.tree.as_mut()?.scrollers);
         let mut changed = Vec::new();
         for &(i, w) in &scrollers {
             let Some(role) = self.a11y_role(i) else { continue };
             let mut node = self.a11y_node(i, role, &w);
             let id = element_id(self.nodes[i].id);
-            let tree = self.a11y.as_mut()?;
+            let tree = self.a11y.tree.as_mut()?;
             let Some(old) = tree.sent.get_mut(&id.0) else { continue };
             node.set_children(old.node.children().to_vec());
             if let Some(size) = old.node.size_of_set() { node.set_size_of_set(size); }
@@ -241,7 +338,7 @@ impl<S: 'static> Runtime<S> {
             // Its fingerprint no longer matches what was sent: the next walk rebuilds it.
             old.print = old.print.wrapping_add(1);
         }
-        let tree = self.a11y.as_mut()?;
+        let tree = self.a11y.tree.as_mut()?;
         tree.scrollers = scrollers;
         tree.stamp = Some(stamp);
         tree.changes = Changes { structure: false, moved: !changed.is_empty() };
@@ -255,14 +352,14 @@ impl<S: 'static> Runtime<S> {
         let n = &self.nodes[i];
         let id = self.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
             .map_or(element_id(n.id), |k| link_id(n.id, k));
-        let sent = self.a11y.as_ref().is_some_and(|t| t.sent.contains_key(&id.0));
+        let sent = self.a11y.tree.as_ref().is_some_and(|t| t.sent.contains_key(&id.0));
         if sent { id } else { ROOT }
     }
 
     /// The whole tree now, whether or not a client listens: `--tree` and tests read it.
     pub fn accessibility_tree(&self) -> TreeUpdate {
         let found = self.a11y_walk();
-        let name = self.a11y.as_ref().map_or("", |t| t.name.as_str());
+        let name = self.a11y.tree.as_ref().map_or("", |t| t.name.as_str());
         let nodes = self.a11y_build(&found, &vec![true; found.slots.len()], name).into_iter().map(|(id, n, _)| (id, n)).collect();
         TreeUpdate { nodes, tree: Some(self.a11y_info()), tree_id: TreeId::ROOT, focus: found.focus }
     }
@@ -284,6 +381,7 @@ impl<S: 'static> Runtime<S> {
             scrolls = scrolls.wrapping_add(id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (s.drawn_x.to_bits() as u64) << 32 ^ s.drawn.y().to_bits() as u64);
         }
         let focus = self.focus.path().map_or(0, hash_str) ^ self.link_focus().map_or(0, |k| k as u64 + 1) << 48;
+        let grafts = self.a11y.grafts.pages.iter().fold(0, |h, g| mix(h, mix(hash_str(&g.parent), g.tree.0.as_u128() as u64 ^ (g.tree.0.as_u128() >> 64) as u64)));
         Stamp {
             commits: self.commits,
             scrolls,
@@ -292,6 +390,7 @@ impl<S: 'static> Runtime<S> {
             viewport: (self.viewport.0.to_bits(), self.viewport.1.to_bits(), self.env.scale.to_bits()),
             name: self.window_title.current().map_or(0, hash_str),
             tooltip: self.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r[0].to_bits() as u64 ^ (r[1].to_bits() as u64) << 32)),
+            grafts,
         }
     }
 
@@ -299,7 +398,7 @@ impl<S: 'static> Runtime<S> {
     fn a11y_walk(&self) -> Found {
         let n_nodes = self.nodes.len();
         let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
-        slots.push(Slot { id: ROOT, element: None, walk: Walk::default(), role: Role::Window, print: 0, set_size: None });
+        slots.push(Slot { id: ROOT, element: None, graft: None, walk: Walk::default(), role: Role::Window, print: 0, set_size: None });
         let mut kids = Vec::with_capacity(n_nodes / 2 + 2);
         let mut walk = vec![Walk::default(); n_nodes];
         let mut scrollers = Vec::new();
@@ -343,10 +442,19 @@ impl<S: 'static> Runtime<S> {
                     focus = self.link_focus().filter(|&k| n.text.as_ref().is_some_and(|t| k < t.cold.links.len()))
                         .map_or(id, |k| link_id(n.id, k));
                 }
-                slots.push(Slot { id, element: Some(i), walk: w, role, print, set_size: None });
+                slots.push(Slot { id, element: Some(i), graft: None, walk: w, role, print, set_size: None });
                 w.slot = slots.len() - 1;
             }
             walk[i] = w;
+        }
+        // Grafted host trees hang under their element's node, in registration order. AccessKit
+        // reaches the host's own nodes through the graft node's tree id.
+        for g in &self.a11y.grafts.pages {
+            let Some(i) = self.nodes.iter().position(|n| n.key.as_deref() == Some(g.parent.as_str())) else { continue };
+            let Some(k) = slots.iter().position(|s| s.element == Some(i)) else { continue };
+            let print = mix(g.tree.0.as_u128() as u64, (g.tree.0.as_u128() >> 64) as u64);
+            kids.push((k, g.node));
+            slots.push(Slot { id: g.node, element: None, graft: Some(g.tree), walk: slots[k].walk, role: Role::GenericContainer, print, set_size: None });
         }
         // The root: its title, size, scale and the tooltip showing.
         let tip = self.help_tooltip().map_or(0, |(t, r)| mix(hash_str(t), r.iter().fold(0, |h, v| mix(h, v.to_bits() as u64))));
@@ -371,6 +479,13 @@ impl<S: 'static> Runtime<S> {
         }
         let mut out = Vec::with_capacity(changed.iter().filter(|c| **c).count());
         for (k, s) in found.slots.iter().enumerate().filter(|(k, _)| changed[*k]) {
+            if let Some(tree) = s.graft {
+                // A transparent container: its only child is the host tree's root.
+                let mut node = AkNode::new(Role::GenericContainer);
+                node.set_tree_id(tree);
+                out.push((s.id, node, s.print));
+                continue;
+            }
             let Some(i) = s.element else {
                 let mut root = AkNode::new(Role::Window);
                 root.set_transform(Affine::scale(f64::from(self.env.scale)));

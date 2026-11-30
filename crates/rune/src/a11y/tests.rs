@@ -184,17 +184,23 @@ fn a_reopened_surface_gets_the_whole_tree() {
     let mut rt = form_rt();
     let mut first = crate::AccessibilityLink::new();
     first.activate();
-    assert!(first.service(&mut rt, "Form").expect("activated").tree.is_some());
+    let updates = first.service(&mut rt, "Form");
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].tree.is_some(), "activated");
     let toggle = request(&rt, "wifi", Ak::Click, None);
     rt.a11y_action(&toggle);
     rt.frame(0.0);
-    assert!(first.service(&mut rt, "Form").expect("the switch changed").tree.is_none());
+    let updates = first.service(&mut rt, "Form");
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].tree.is_none(), "the switch changed");
     drop(first);
     let mut second = crate::AccessibilityLink::new();
     rt.frame(0.0);
-    assert!(second.service(&mut rt, "Form").is_none(), "nothing before the new client asks");
+    assert!(second.service(&mut rt, "Form").is_empty(), "nothing before the new client asks");
     second.activate();
-    assert!(second.service(&mut rt, "Form").expect("activated").tree.is_some());
+    let updates = second.service(&mut rt, "Form");
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].tree.is_some(), "activated");
 }
 
 #[derive(Default)]
@@ -439,4 +445,81 @@ fn updates_report_structure_and_motion_beyond_accesskit_events() {
     rt.frame(1.0 / 60.0);
     assert!(rt.a11y_update().is_some(), "a scroll sends its viewport");
     assert!(rt.a11y_changes().moved, "a scroll moves boxes");
+}
+
+/// A host's own AccessKit tree (an embedded page's) grafts under one of our elements: the
+/// adapter holds its nodes as a non-ROOT tree behind a graft node, and its actions reach the
+/// host instead of being dropped.
+#[test]
+fn a_grafted_host_tree_joins_ours_and_its_actions_reach_the_host() {
+    use std::sync::{Arc, Mutex};
+
+    use accesskit::{Node as AkNode, NodeId as AkId, TreeId, TreeInfo, TreeUpdate, Uuid};
+
+    #[derive(Default)]
+    struct Page;
+    let heard: Arc<Mutex<Vec<(TreeId, AkId)>>> = Arc::default();
+    let mut rt = Runtime::new(Page, |_: &Page, _: &mut Cx<Page>| {
+        col().child(col().key("page").role("group").w(300.0).h(200.0))
+    }, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let page = TreeId(Uuid::from_u128(7));
+    assert!(rt.a11y_graft("page", page));
+    assert!(!rt.a11y_graft("page", page), "one graft per tree");
+    assert!(!rt.a11y_graft("page", TreeId::ROOT), "the root tree is ours");
+
+    // The page's full tree: one button, which Rune knows nothing about.
+    let button = AkId(11);
+    let delta = |tree, info| TreeUpdate {
+        nodes: vec![(button, {
+            let mut n = AkNode::new(Role::Button);
+            n.set_label("Sign in");
+            n
+        })],
+        tree: info,
+        tree_id: tree,
+        focus: button,
+    };
+    let full = || TreeInfo { root: button, toolkit_name: Some("CEF".into()), toolkit_version: None };
+    assert!(!rt.a11y_subtree(delta(page, Some(full()))), "the graft node has not reached the adapter");
+
+    let mut link = crate::AccessibilityLink::new();
+    link.activate();
+    let updates = link.service(&mut rt, "Graft");
+    assert_eq!(updates.len(), 1, "our tree alone before the page says anything");
+    let (graft, graft_node) = updates[0].nodes.iter().find(|(_, n)| n.tree_id() == Some(page)).expect("a graft node");
+    assert!(graft_node.children().is_empty(), "a graft node's only child is its tree's root: {:?}", graft_node.children());
+    let parent = &updates[0].nodes.iter().find(|(_, n)| n.author_id() == Some("page")).expect("the parent").1;
+    assert!(parent.children().contains(graft), "the element lists the graft node: {:?}", parent.children());
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.tree_id() == Some(page)), "a whole build holds it too");
+
+    assert!(!rt.a11y_subtree(delta(page, None)), "a tree's first update must carry its info");
+    assert!(!rt.a11y_subtree(delta(TreeId(Uuid::from_u128(9)), Some(full()))), "not grafted");
+    assert!(rt.a11y_subtree(delta(page, Some(full()))));
+    let updates = link.service(&mut rt, "Graft");
+    assert_eq!(updates.len(), 1, "the page's own update: our tree did not change");
+    assert_eq!(updates[0].tree_id, page);
+    assert!(updates[0].tree.is_some(), "the tree's first update carries its info");
+    assert!(updates[0].nodes.iter().any(|(id, n)| *id == button && n.role() == Role::Button));
+
+    // An action on the page's button goes to the host; one on a tree we never grafted is
+    // still dropped.
+    let clicks = heard.clone();
+    rt.a11y_action_handler(Box::new(move |tree, request| clicks.lock().unwrap().push((tree, request.target_node))));
+    link.action(ActionRequest { action: Ak::Click, target_tree: page, target_node: button, data: None });
+    assert!(link.service(&mut rt, "Graft").is_empty(), "the page's action changes nothing of ours");
+    assert_eq!(heard.lock().unwrap().as_slice(), [(page, button)]);
+    link.action(ActionRequest { action: Ak::Click, target_tree: TreeId(Uuid::from_u128(9)), target_node: button, data: None });
+    assert!(link.service(&mut rt, "Graft").is_empty());
+    assert_eq!(heard.lock().unwrap().len(), 1, "a tree we never grafted is not the host's");
+
+    // Ungrafting drops the graft node from its parent, and the page's queues with it.
+    assert!(rt.a11y_ungraft(page));
+    assert!(!rt.a11y_ungraft(page), "gone already");
+    assert!(!rt.a11y_subtree(delta(page, Some(full()))), "no longer grafted");
+    let updates = link.service(&mut rt, "Graft");
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].nodes.iter().any(|(_, n)| n.author_id() == Some("page")), "the parent is resent");
+    assert!(updates[0].nodes.iter().all(|(_, n)| n.tree_id().is_none()), "without the graft node");
 }

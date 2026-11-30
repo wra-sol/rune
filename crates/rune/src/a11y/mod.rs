@@ -102,11 +102,18 @@ impl AccessibilityLink {
     /// What an assistive client's first request does: the next update holds the whole tree.
     pub fn activate(&self) { self.shared.push(|i| i.asked = Asked::Activate); }
 
-    /// Runs what the link heard on `rt`, then returns the tree's changes for the adapter, as a
-    /// host's turn does. `name` names the root when the runtime has no window title.
-    pub fn service<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) -> Option<TreeUpdate> {
+    /// Tests: an action, as the platform adapter's handler would have heard it.
+    #[cfg(test)]
+    pub(crate) fn action(&self, request: ActionRequest) { self.shared.push(|i| i.actions.push(request)); }
+
+    /// Runs what the link heard on `rt`, then returns every update for the adapter: our tree's
+    /// changes, then any grafted host trees', in the order the adapter must apply them. `name`
+    /// names the root when the runtime has no window title.
+    pub fn service<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) -> Vec<TreeUpdate> {
         self.receive(rt, name);
-        self.update(rt)
+        let mut out: Vec<TreeUpdate> = self.update(rt).into_iter().collect();
+        out.extend(rt.a11y_take_subtrees());
+        out
     }
 
     /// The runtime's tree belonged to an earlier adapter: drop it before this link reads or
@@ -216,8 +223,7 @@ impl Adapter {
     }
 
     /// Runs what the adapter heard on `rt`, then sends the tree's changes. Returns whether
-    /// actions were queued, which need a frame. `name` names the root when the runtime has no
-    /// window title.
+    /// an action needs a frame. `name` names the root when the runtime has no window title.
     pub(crate) fn service<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) -> bool {
         let queued = self.receive(rt, name);
         self.sync(rt);
@@ -225,19 +231,22 @@ impl Adapter {
     }
 
     /// Runs what the adapter heard on `rt`: activation, deactivation and actions. True when
-    /// an action was queued for the next frame. Windows hosts call it from the wake, not from
-    /// `about_to_wait`, where a redraw request would wait for the loop's next wake.
+    /// an action was taken (ours, or a grafted tree's handed to the host), which needs a
+    /// frame. Windows hosts call it from the wake, not from `about_to_wait`, where a redraw
+    /// request would wait for the loop's next wake.
     pub(crate) fn receive<S: 'static>(&mut self, rt: &mut Runtime<S>, name: &str) -> bool {
         self.link.receive(rt, name)
     }
 
-    /// Sends the tree's changes since the last update, when a client listens.
+    /// Sends the tree's changes since the last update, when a client listens. Grafted host
+    /// trees go after theirs, so the graft nodes exist in the adapter before the trees do.
     pub(crate) fn sync<S: 'static>(&mut self, rt: &mut Runtime<S>) {
         if let Some(update) = self.link.update(rt) {
             self.send(update);
             #[cfg(all(feature = "accessibility", target_os = "windows"))]
             self.inner.notify(rt.a11y_changes());
         }
+        for update in rt.a11y_take_subtrees() { self.send(update); }
     }
 }
 
