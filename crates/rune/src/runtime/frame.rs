@@ -233,6 +233,9 @@ impl<S: 'static> Runtime<S> {
             self.dirty = true;
         }
         if let Some(title) = tx.title.take() { self.window_title.set(title); }
+        // A handler's graft commands: an embedded page's tree joins ours, and its updates
+        // follow our tree's, in the order the handler asked.
+        self.apply_a11y_calls(tx);
         if let Some(mut request) = tx.window_frame.take() {
             request.spring = (request.animate && !tx.instant && !self.reduced_motion).then(|| tx.motion.unwrap_or(motion::DEFAULT));
             self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));

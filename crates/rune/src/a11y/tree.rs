@@ -21,6 +21,9 @@ const SUB: u32 = 16;
 const LINK_BASE: u64 = 0x8000;
 /// Graft node ids sit above every element's, whose id is its `NodeId << 16`.
 const GRAFT_BASE: u64 = 1 << 62;
+/// Queued page updates held for one adapter before the oldest are dropped and the page is
+/// asked for a full tree again. A page this far behind is usually not on screen.
+const PENDING_MAX: usize = 256;
 
 pub(crate) fn element_id(id: NodeId) -> AkId { AkId(id.0 << SUB) }
 pub(crate) fn line_id(id: NodeId, line: usize) -> AkId { AkId((id.0 << SUB) | (1 + line as u64).min(LINK_BASE - 1)) }
@@ -201,14 +204,22 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Queue one of a grafted tree's updates for the adapter, as the host delivered it: the
-    /// adapter sends it right after this tree's own next update. False when `update` names a
-    /// tree that is not grafted, when the tree's first update does not carry its [`TreeInfo`]
-    /// (AccessKit requires it), or while the graft node pointing at it has not reached the
-    /// adapter (before the first frame after activation: the host resends its full update).
+    /// adapter sends it after this tree's next update, so a graft node and the tree it points
+    /// at can arrive in one turn (and several updates keep their order). False when `update`
+    /// names a tree that is not grafted, when the tree's first update does not carry its
+    /// [`TreeInfo`] (AccessKit requires it), or while no client listens: the adapter starts
+    /// cold, so its host sends a full update to the next one.
     pub fn a11y_subtree(&mut self, update: TreeUpdate) -> bool {
         let Some(g) = self.a11y.grafts.pages.iter_mut().find(|g| g.tree == update.tree_id) else { return false };
         if !g.seeded && update.tree.is_none() { return false; }
-        if !self.a11y.tree.as_ref().is_some_and(|t| t.sent.contains_key(&g.node.0)) { return false; }
+        if self.a11y.tree.is_none() { return false; }
+        // A page far ahead of the adapter (its element hidden, say) starts over from the
+        // host's next full update instead of holding a queue that may never drain.
+        if self.a11y.grafts.pending.len() >= PENDING_MAX {
+            self.a11y.grafts.pending.retain(|u| u.tree_id != update.tree_id);
+            g.seeded = false;
+            return false;
+        }
         g.seeded = true;
         self.a11y.grafts.pending.push(update);
         true
@@ -221,9 +232,21 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// The grafted trees' updates waiting for the adapter's next turn, in the order they
-    /// arrived. The adapter sends them after this tree's own update, so the graft nodes exist
-    /// before their trees do.
-    pub(crate) fn a11y_take_subtrees(&mut self) -> Vec<TreeUpdate> { std::mem::take(&mut self.a11y.grafts.pending) }
+    /// arrived, for the trees whose graft node is already in the adapter's tree. The rest stay
+    /// queued for the update that carries their graft node, so a graft registered and fed in
+    /// one handler arrives whole.
+    pub(crate) fn a11y_take_subtrees(&mut self) -> Vec<TreeUpdate> {
+        let tree = self.a11y.tree.as_ref();
+        let mut held = Vec::new();
+        for g in &self.a11y.grafts.pages {
+            if tree.is_some_and(|t| t.sent.contains_key(&g.node.0)) { held.push(g.tree); }
+        }
+        if held.is_empty() { return Vec::new(); }
+        let pending = std::mem::take(&mut self.a11y.grafts.pending);
+        let (out, rest) = pending.into_iter().partition(|u| held.contains(&u.tree_id));
+        self.a11y.grafts.pending = rest;
+        out
+    }
 
     /// An assistive client asked for this surface's tree: the next update holds all of it.
     pub(crate) fn a11y_activate(&mut self, name: &str) {

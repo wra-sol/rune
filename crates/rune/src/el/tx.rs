@@ -9,6 +9,7 @@ use crate::el::*;
 mod keys;
 mod press;
 mod scroll;
+mod graft;
 
 /// What a handler may say about the commit it causes.
 #[derive(Clone, Debug, Default)]
@@ -101,6 +102,8 @@ pub struct Tx {
     pub(crate) playground: Vec<crate::playground::Request>,
     /// `Tx::invalidate_memos_by_prefix`.
     pub(crate) evict_memos: Vec<String>,
+    /// `Tx::a11y_graft` and kin, in the order asked.
+    pub(crate) a11y_calls: Vec<graft::A11yCall>,
     /// `Tx::clock`.
     pub(crate) clock: f64,
 }

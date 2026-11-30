@@ -482,7 +482,7 @@ fn a_grafted_host_tree_joins_ours_and_its_actions_reach_the_host() {
         focus: button,
     };
     let full = || TreeInfo { root: button, toolkit_name: Some("CEF".into()), toolkit_version: None };
-    assert!(!rt.a11y_subtree(delta(page, Some(full()))), "the graft node has not reached the adapter");
+    assert!(!rt.a11y_subtree(delta(page, Some(full()))), "no client listens yet");
 
     let mut link = crate::AccessibilityLink::new();
     link.activate();
@@ -522,4 +522,108 @@ fn a_grafted_host_tree_joins_ours_and_its_actions_reach_the_host() {
     assert_eq!(updates.len(), 1);
     assert!(updates[0].nodes.iter().any(|(_, n)| n.author_id() == Some("page")), "the parent is resent");
     assert!(updates[0].nodes.iter().all(|(_, n)| n.tree_id().is_none()), "without the graft node");
+}
+
+/// A handler reaches the graft API through `Tx`: a poll (or any `update`) can register the
+/// page, feed several of its updates in one turn and replace the action handler.
+#[test]
+fn tx_a11y_calls_graft_feed_and_ungraft_in_order() {
+    use std::sync::{Arc, Mutex};
+
+    use accesskit::{Node as AkNode, NodeId as AkId, TreeId, TreeInfo, TreeUpdate, Uuid};
+
+    #[derive(Default)]
+    struct Page;
+    let (first, second): (Arc<Mutex<u32>>, Arc<Mutex<u32>>) = Default::default();
+    let mut rt = Runtime::new(Page, |_: &Page, _: &mut Cx<Page>| {
+        col().child(col().key("page").role("group").w(300.0).h(200.0))
+    }, (400.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let page = TreeId(Uuid::from_u128(21));
+    let button = AkId(11);
+    let update = |label: &str, info: bool| TreeUpdate {
+        nodes: vec![(button, {
+            let mut n = AkNode::new(Role::Button);
+            n.set_label(label);
+            n
+        })],
+        tree: info.then(|| TreeInfo { root: button, toolkit_name: Some("CEF".into()), toolkit_version: None }),
+        tree_id: page,
+        focus: button,
+    };
+    let mut link = crate::AccessibilityLink::new();
+    link.activate();
+    assert_eq!(link.service(&mut rt, "Tx").len(), 1, "the tree before any graft");
+
+    // One turn, as a poll's `Tx` does: graft, two of the page's updates, then a handler the
+    // second one replaces.
+    let (a, b) = (first.clone(), second.clone());
+    rt.update(move |_, tx| {
+        tx.a11y_graft("page", page);
+        tx.a11y_subtree(update("Sign in", true));
+        tx.a11y_subtree(update("Sign out", false));
+        tx.a11y_action_handler(Box::new(move |_, _| *a.lock().unwrap() += 1));
+        tx.a11y_action_handler(Box::new(move |_, _| *b.lock().unwrap() += 1));
+    });
+    let updates = link.service(&mut rt, "Tx");
+    assert_eq!(updates.len(), 3, "our tree, then the page's two updates");
+    assert!(updates[0].nodes.iter().any(|(_, n)| n.tree_id() == Some(page)), "the graft node joins our tree");
+    assert!(updates[1..].iter().all(|u| u.tree_id == page), "the page's own trees follow ours");
+    assert_eq!(updates[1].nodes[0].1.label(), Some("Sign in"), "in the order asked");
+    assert_eq!(updates[2].nodes[0].1.label(), Some("Sign out"));
+
+    link.action(ActionRequest { action: Ak::Click, target_tree: page, target_node: button, data: None });
+    assert!(link.service(&mut rt, "Tx").is_empty());
+    assert_eq!(*first.lock().unwrap(), 0, "the latest handler wins");
+    assert_eq!(*second.lock().unwrap(), 1);
+
+    rt.update(|_, tx| tx.a11y_ungraft(page));
+    let updates = link.service(&mut rt, "Tx");
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].nodes.iter().any(|(_, n)| n.author_id() == Some("page")), "the parent is resent");
+    assert!(updates[0].nodes.iter().all(|(_, n)| n.tree_id().is_none()), "without the graft node");
+}
+
+/// The same bridge from an `AppSpec::poll`: the poll's `Tx` grafts the page and hands it its
+/// first tree, and the frame that ran it sends both.
+#[test]
+fn a_poll_grafts_its_page_through_tx() {
+    use accesskit::{Node as AkNode, NodeId as AkId, TreeId, TreeInfo, TreeUpdate, Uuid};
+
+    const PAGE: TreeId = TreeId(Uuid::from_u128(33));
+    const BUTTON: AkId = AkId(7);
+
+    #[derive(Default)]
+    struct Host { grafted: bool }
+
+    fn poll(s: &mut Host, _: f64, tx: &mut crate::Tx) -> bool {
+        if s.grafted { return false; }
+        s.grafted = true;
+        let mut node = AkNode::new(Role::Button);
+        node.set_label("Open");
+        tx.a11y_graft("page", PAGE);
+        tx.a11y_subtree(TreeUpdate {
+            nodes: vec![(BUTTON, node)],
+            tree: Some(TreeInfo { root: BUTTON, toolkit_name: Some("CEF".into()), toolkit_version: None }),
+            tree_id: PAGE,
+            focus: BUTTON,
+        });
+        true
+    }
+
+    let mut rt = Runtime::new(Host::default(), |_: &Host, _: &mut Cx<Host>| {
+        col().child(col().key("page").role("group").w(200.0).h(100.0))
+    }, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let mut link = crate::AccessibilityLink::new();
+    link.activate();
+    assert_eq!(link.service(&mut rt, "Poll").len(), 1, "activated before the poll runs");
+    rt.poll = Some(poll);
+    rt.frame(0.0);
+    let updates = link.service(&mut rt, "Poll");
+    assert_eq!(updates.len(), 2, "our tree with the graft node, then the page's");
+    assert!(updates[0].nodes.iter().any(|(_, n)| n.tree_id() == Some(PAGE)));
+    assert_eq!(updates[1].tree_id, PAGE);
+    assert!(updates[1].nodes.iter().any(|(id, n)| *id == BUTTON && n.label() == Some("Open")));
 }
