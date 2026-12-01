@@ -243,7 +243,15 @@ impl<S: 'static> Runtime<S> {
         }
         if held.is_empty() { return Vec::new(); }
         let pending = std::mem::take(&mut self.a11y.grafts.pending);
-        let (out, rest) = pending.into_iter().partition(|u| held.contains(&u.tree_id));
+        let (out, rest) = pending.into_iter().partition::<Vec<_>, _>(|u| held.contains(&u.tree_id));
+        if crate::a11y::log() {
+            for update in &out {
+                eprintln!("rune: a11y: releasing grafted tree {:?} ({} nodes)", update.tree_id, update.nodes.len());
+            }
+            if !rest.is_empty() {
+                eprintln!("rune: a11y: {} grafted updates still waiting for their graft node", rest.len());
+            }
+        }
         self.a11y.grafts.pending = rest;
         out
     }
@@ -473,8 +481,21 @@ impl<S: 'static> Runtime<S> {
         // Grafted host trees hang under their element's node, in registration order. AccessKit
         // reaches the host's own nodes through the graft node's tree id.
         for g in &self.a11y.grafts.pages {
-            let Some(i) = self.nodes.iter().position(|n| n.key.as_deref() == Some(g.parent.as_str())) else { continue };
-            let Some(k) = slots.iter().position(|s| s.element == Some(i)) else { continue };
+            let Some(i) = self.nodes.iter().position(|n| n.key.as_deref() == Some(g.parent.as_str())) else {
+                if crate::a11y::log() {
+                    eprintln!("rune: a11y: graft {:?}: no element keyed {:?}", g.tree, g.parent);
+                }
+                continue;
+            };
+            let Some(k) = slots.iter().position(|s| s.element == Some(i)) else {
+                if crate::a11y::log() {
+                    eprintln!("rune: a11y: graft {:?}: element {:?} is not a node", g.tree, g.parent);
+                }
+                continue;
+            };
+            if crate::a11y::log() {
+                eprintln!("rune: a11y: graft {:?} under {:?} as {:?}", g.tree, g.parent, g.node);
+            }
             let print = mix(g.tree.0.as_u128() as u64, (g.tree.0.as_u128() >> 64) as u64);
             kids.push((k, g.node));
             slots.push(Slot { id: g.node, element: None, graft: Some(g.tree), walk: slots[k].walk, role: Role::GenericContainer, print, set_size: None });
