@@ -627,3 +627,66 @@ fn a_poll_grafts_its_page_through_tx() {
     assert_eq!(updates[1].tree_id, PAGE);
     assert!(updates[1].nodes.iter().any(|(id, n)| *id == BUTTON && n.label() == Some("Open")));
 }
+
+/// The embedded-pane shape crab-app uses: a keyed, focusable container with no
+/// explicit role. If this parent is not a node, a graft asked for it is dropped
+/// without a word.
+#[test]
+fn a_keyed_focusable_container_without_a_role_hosts_a_graft() {
+    use accesskit::{Node as AkNode, NodeId as AkId, TreeId, TreeInfo, TreeUpdate, Uuid};
+
+    #[derive(Default)]
+    struct Pane;
+    let mut rt = Runtime::new(
+        Pane,
+        |_: &Pane, _: &mut Cx<Pane>| {
+            col().child(
+                col()
+                    .key("page")
+                    .focusable(true)
+                    .no_focus_ring()
+                    .native_surface(&crate::NativeSurface::new(), crate::SurfaceFit::Fill)
+                    .w(300.0)
+                    .h(200.0),
+            )
+        },
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let page = TreeId(Uuid::from_u128(41));
+    let button = AkId(11);
+    let update = || TreeUpdate {
+        nodes: vec![(button, {
+            let mut n = AkNode::new(Role::Button);
+            n.set_label("Sign in");
+            n
+        })],
+        tree: Some(TreeInfo { root: button, toolkit_name: Some("CEF".into()), toolkit_version: None }),
+        tree_id: page,
+        focus: button,
+    };
+
+    let mut link = crate::AccessibilityLink::new();
+    link.activate();
+    let _ = link.service(&mut rt, "Pane");
+
+    rt.update(|_, tx| {
+        tx.a11y_graft("page", page);
+        tx.a11y_subtree(update());
+    });
+    let updates = link.service(&mut rt, "Pane");
+
+    assert!(
+        updates[0]
+            .nodes
+            .iter()
+            .any(|(_, n)| n.tree_id() == Some(page)),
+        "the graft node must be in our tree"
+    );
+    assert!(
+        updates.iter().any(|u| u.tree_id == page && u.nodes.iter().any(|(_, n)| n.label().as_deref() == Some("Sign in"))),
+        "the page's own tree must follow"
+    );
+}
