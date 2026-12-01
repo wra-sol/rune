@@ -482,19 +482,27 @@ fn a_grafted_host_tree_joins_ours_and_its_actions_reach_the_host() {
         focus: button,
     };
     let full = || TreeInfo { root: button, toolkit_name: Some("CEF".into()), toolkit_version: None };
-    assert!(!rt.a11y_subtree(delta(page, Some(full()))), "no client listens yet");
+    // A freshly grafted tree still needs its info before deltas.
+    let fresh = TreeId(Uuid::from_u128(8));
+    assert!(rt.a11y_graft("page", fresh));
+    assert!(!rt.a11y_subtree(delta(fresh, None)), "a tree's first update must carry its info");
+    assert!(rt.a11y_ungraft(fresh));
+
+    // Delivered before any client listens: kept, because it is the only full tree the host
+    // will send, and a client that appears later must not find an empty page.
+    assert!(rt.a11y_subtree(delta(page, Some(full()))), "kept for the first client");
 
     let mut link = crate::AccessibilityLink::new();
     link.activate();
     let updates = link.service(&mut rt, "Graft");
-    assert_eq!(updates.len(), 1, "our tree alone before the page says anything");
+    assert_eq!(updates.len(), 2, "our tree, then the page's kept tree");
+    assert!(updates[1].nodes.iter().any(|(_, n)| n.label().as_deref() == Some("Sign in")));
     let (graft, graft_node) = updates[0].nodes.iter().find(|(_, n)| n.tree_id() == Some(page)).expect("a graft node");
     assert!(graft_node.children().is_empty(), "a graft node's only child is its tree's root: {:?}", graft_node.children());
     let parent = &updates[0].nodes.iter().find(|(_, n)| n.author_id() == Some("page")).expect("the parent").1;
     assert!(parent.children().contains(graft), "the element lists the graft node: {:?}", parent.children());
     assert!(rt.accessibility_tree().nodes.iter().any(|(_, n)| n.tree_id() == Some(page)), "a whole build holds it too");
 
-    assert!(!rt.a11y_subtree(delta(page, None)), "a tree's first update must carry its info");
     assert!(!rt.a11y_subtree(delta(TreeId(Uuid::from_u128(9)), Some(full()))), "not grafted");
     assert!(rt.a11y_subtree(delta(page, Some(full()))));
     let updates = link.service(&mut rt, "Graft");

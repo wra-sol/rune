@@ -46,6 +46,10 @@ pub(crate) struct Graft {
     /// A full update for the tree has reached the adapter since it (re)started. AccessKit
     /// panics on a tree's first update without its info, so deltas wait for one.
     seeded: bool,
+    /// The host's last full update. A client can appear long after the page loaded, and a
+    /// host has no way to know it did, so the adapter's first turn starts from this rather
+    /// than from deltas it could never apply.
+    last_full: Option<TreeUpdate>,
 }
 
 /// Host trees grafted under our elements, and the deltas they sent since the adapter's last
@@ -190,7 +194,7 @@ impl<S: 'static> Runtime<S> {
         if tree == TreeId::ROOT || self.a11y.grafts.pages.iter().any(|g| g.tree == tree) { return false; }
         let node = AkId(GRAFT_BASE | self.a11y.grafts.next);
         self.a11y.grafts.next += 1;
-        self.a11y.grafts.pages.push(Graft { parent: parent.to_owned(), tree, node, seeded: false });
+        self.a11y.grafts.pages.push(Graft { parent: parent.to_owned(), tree, node, seeded: false, last_full: None });
         true
     }
 
@@ -207,12 +211,14 @@ impl<S: 'static> Runtime<S> {
     /// adapter sends it after this tree's next update, so a graft node and the tree it points
     /// at can arrive in one turn (and several updates keep their order). False when `update`
     /// names a tree that is not grafted, when the tree's first update does not carry its
-    /// [`TreeInfo`] (AccessKit requires it), or while no client listens: the adapter starts
-    /// cold, so its host sends a full update to the next one.
+    /// [`TreeInfo`] (AccessKit requires it).
+    ///
+    /// A page delivered before any client listens is still the host's state, and it is the
+    /// only full update the host may ever send, so it is kept for the adapter's first turn.
     pub fn a11y_subtree(&mut self, update: TreeUpdate) -> bool {
         let Some(g) = self.a11y.grafts.pages.iter_mut().find(|g| g.tree == update.tree_id) else { return false };
         if !g.seeded && update.tree.is_none() { return false; }
-        if self.a11y.tree.is_none() { return false; }
+        if update.tree.is_some() { g.last_full = Some(update.clone()); }
         // A page far ahead of the adapter (its element hidden, say) starts over from the
         // host's next full update instead of holding a queue that may never drain.
         if self.a11y.grafts.pending.len() >= PENDING_MAX {
@@ -262,14 +268,30 @@ impl<S: 'static> Runtime<S> {
         tree.full = true;
         tree.stamp = None;
         name.clone_into(&mut tree.name);
+        // Every graft starts the new adapter from the host's last full tree. Nothing else
+        // can: the host does not hear that a client arrived or left.
+        let seeds = self
+            .a11y
+            .grafts
+            .pages
+            .iter()
+            .filter(|g| !self.a11y.grafts.pending.iter().any(|u| u.tree_id == g.tree && u.tree.is_some()))
+            .filter_map(|g| g.last_full.clone().map(|full| (g.tree, full)))
+            .collect::<Vec<_>>();
+        for (tree_id, full) in seeds {
+            if let Some(g) = self.a11y.grafts.pages.iter_mut().find(|g| g.tree == tree_id) {
+                g.seeded = true;
+            }
+            self.a11y.grafts.pending.push(full);
+        }
     }
 
     /// Nobody listens any more: drop the tree and stop building it. Grafted trees start cold
     /// with the next adapter, so their hosts resend a full update before deltas.
     pub(crate) fn a11y_deactivate(&mut self) {
+        // Our tree belonged to the adapter that left; the hosts' trees did not. Keep their
+        // queued updates so the next adapter is not left with an empty page.
         self.a11y.tree = None;
-        self.a11y.grafts.pending.clear();
-        for g in &mut self.a11y.grafts.pages { g.seeded = false; }
     }
 
     /// What the last update changed that AccessKit doesn't announce.
